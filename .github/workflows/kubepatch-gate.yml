@@ -1,0 +1,80 @@
+name: KubePatch-Gate Cluster Readiness & Drift CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  cluster-readiness-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install kubectl and kind
+        run: |
+          set -euo pipefail
+          KUBE_VERSION=$(curl -L -s https://dl.k8s.io/release/stable.txt)
+          curl -Lo /tmp/kubectl "https://dl.k8s.io/release/${KUBE_VERSION}/bin/linux/amd64/kubectl"
+          chmod +x /tmp/kubectl
+          sudo mv /tmp/kubectl /usr/local/bin/kubectl
+
+          curl -Lo /tmp/kind "https://kind.sigs.k8s.io/dl/v0.25.0/kind-linux-amd64"
+          chmod +x /tmp/kind
+          sudo mv /tmp/kind /usr/local/bin/kind
+
+      - name: Create kind cluster and apply test workload
+        run: |
+          set -euo pipefail
+          sed "s|kindest/node:v1.35.12|kindest/node:v1.35.1|g" kind/cluster-config.yaml \
+            | kind create cluster --name kubepatch-lab --config - --wait 120s
+          kubectl apply -f kind/test-workload.yaml
+          kubectl wait --for=condition=Available deployment/web-ha --timeout=90s
+          kubectl get nodes -o wide
+          kubectl get pdb
+
+      - name: Run Stage 1 version drift check
+        run: |
+          set -euo pipefail
+          python3 scripts/drift_check.py --out drift-report.json --warn-days 21
+
+      - name: Run Stage 3 webhook, CNI, and CSI pre-upgrade check
+        run: |
+          set -euo pipefail
+          python3 scripts/preupgrade_check.py --out preupgrade-report.json
+
+      - name: Run Stage 4 pre-upgrade smoke gate
+        run: |
+          set -euo pipefail
+          python3 scripts/smoke_gate.py --phase pre-upgrade --out smoke-pre.json
+
+      - name: Test node drain and post-upgrade smoke gate
+        run: |
+          set -euo pipefail
+          kubectl drain kubepatch-lab-worker --ignore-daemonsets --delete-emptydir-data --timeout=60s
+          kubectl uncordon kubepatch-lab-worker
+          kubectl wait --for=condition=Available deployment/web-ha --timeout=90s
+          python3 scripts/smoke_gate.py --phase post-upgrade --out smoke-post.json
+
+      - name: Upload JSON gate reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubepatch-gate-reports
+          path: |
+            drift-report.json
+            preupgrade-report.json
+            smoke-pre.json
+            smoke-post.json
+          if-no-files-found: warn
+          retention-days: 14
